@@ -2,6 +2,8 @@ import asyncio
 import logging
 import shutil
 from dataclasses import dataclass
+from html import escape
+from threading import Event
 from uuid import uuid4
 
 from aiogram import Bot, Dispatcher, F
@@ -14,9 +16,13 @@ from aiogram.client.telegram import (
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
+    BotCommand,
     CallbackQuery,
     FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
     Message,
+    URLInputFile,
 )
 
 from loading.config import ALLOWED_USERS, BOT_TOKEN
@@ -29,7 +35,12 @@ from loading.progress import (
     render_download_progress,
 )
 from loading.services.downloader import (
+    DownloadCancelled,
     download_video,
+)
+from loading.services.history import (
+    add_history_item,
+    get_user_history,
 )
 from loading.services.video_info import (
     extract_video_info,
@@ -39,11 +50,9 @@ from loading.services.video_info import (
 
 dispatcher = Dispatcher()
 
-# Безопасный лимит одного итогового файла.
 MAX_FILE_SIZE = 1900 * 1024 * 1024
 
-# Одновременно могут выполняться
-# максимум две загрузки.
+# Две одновременные загрузки.
 download_semaphore = asyncio.Semaphore(2)
 
 
@@ -53,15 +62,29 @@ class PendingVideo:
     source_message_id: int
 
 
-# Ключ:
-# (chat_id, message_id сообщения бота)
+@dataclass
+class ActiveDownload:
+    user_id: int
+    chat_id: int
+    status_message_id: int
+    cancel_event: Event
+
+
 pending_videos: dict[
     tuple[int, int],
     PendingVideo,
 ] = {}
 
+# Ключ — job_id конкретной загрузки.
+active_downloads: dict[
+    str,
+    ActiveDownload,
+] = {}
 
-def is_allowed(message: Message) -> bool:
+
+def is_allowed(
+    message: Message,
+) -> bool:
     if message.from_user is None:
         return False
 
@@ -76,6 +99,48 @@ def pending_key(
     message_id: int,
 ) -> tuple[int, int]:
     return chat_id, message_id
+
+
+def build_download_cancel_keyboard(
+    job_id: str,
+) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✖️ Отменить загрузку",
+                    callback_data=(
+                        f"download_cancel:{job_id}"
+                    ),
+                )
+            ]
+        ]
+    )
+
+
+async def setup_bot_commands(
+    bot: Bot,
+) -> None:
+    await bot.set_my_commands(
+        [
+            BotCommand(
+                command="start",
+                description="Открыть главное меню",
+            ),
+            BotCommand(
+                command="help",
+                description="Что умеет бот",
+            ),
+            BotCommand(
+                command="history",
+                description="Последние 10 загрузок",
+            ),
+            BotCommand(
+                command="id",
+                description="Показать Telegram ID",
+            ),
+        ]
+    )
 
 
 async def delete_message_safely(
@@ -102,8 +167,26 @@ async def delete_after(
     try:
         await message.delete()
     except Exception:
-        # Сообщение мог удалить пользователь.
         pass
+
+
+async def edit_status_message(
+    message: Message,
+    text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> None:
+    if message.photo:
+        await message.edit_caption(
+            caption=text,
+            parse_mode="HTML",
+            reply_markup=reply_markup,
+        )
+    else:
+        await message.edit_text(
+            text=text,
+            parse_mode="HTML",
+            reply_markup=reply_markup,
+        )
 
 
 async def progress_worker(
@@ -112,8 +195,13 @@ async def progress_worker(
         DownloadProgress | None
     ],
     height: str,
+    job_id: str,
 ) -> None:
     last_text: str | None = None
+
+    keyboard = build_download_cancel_keyboard(
+        job_id
+    )
 
     while True:
         progress = await progress_queue.get()
@@ -130,15 +218,18 @@ async def progress_worker(
             continue
 
         try:
-            await message.edit_text(text)
+            await edit_status_message(
+                message=message,
+                text=text,
+                reply_markup=keyboard,
+            )
             last_text = text
 
         except TelegramBadRequest as error:
-            # Telegram возвращает ошибку,
-            # если текст сообщения не изменился.
-            if "message is not modified" not in str(
-                error
-            ).lower():
+            if (
+                "message is not modified"
+                not in str(error).lower()
+            ):
                 logging.exception(
                     "Не удалось обновить прогресс"
                 )
@@ -163,6 +254,84 @@ async def id_handler(
     )
 
 
+@dispatcher.message(Command("help"))
+async def help_handler(
+    message: Message,
+) -> None:
+    if not is_allowed(message):
+        await message.answer("Нет доступа.")
+        return
+
+    await message.answer(
+        "ℹ️ <b>Что умеет loading...</b>\n\n"
+        "Отправь ссылку на видео, затем выбери "
+        "нужное качество. Бот скачает файл и "
+        "отправит его прямо в Telegram.\n\n"
+        "<b>Поддерживаются:</b>\n"
+        "• YouTube\n"
+        "• VK Видео\n"
+        "• Rutube\n"
+        "• TikTok\n\n"
+        "<b>Команды:</b>\n"
+        "/start — главное меню\n"
+        "/history — последние 10 загрузок\n"
+        "/id — твой Telegram ID\n"
+        "/help — эта справка\n\n"
+        "Во время скачивания файл можно отменить "
+        "кнопкой под прогрессом.\n\n"
+        "Максимальный размер одного файла: "
+        "примерно 1,9 ГБ.",
+        parse_mode="HTML",
+    )
+
+
+@dispatcher.message(Command("history"))
+async def history_handler(
+    message: Message,
+) -> None:
+    if not is_allowed(message):
+        await message.answer("Нет доступа.")
+        return
+
+    if message.from_user is None:
+        return
+
+    items = await get_user_history(
+        message.from_user.id
+    )
+
+    if not items:
+        await message.answer(
+            "📚 История пока пустая."
+        )
+        return
+
+    rows: list[str] = [
+        "📚 <b>Последние загрузки</b>",
+    ]
+
+    for index, item in enumerate(
+        items,
+        start=1,
+    ):
+        safe_title = escape(item.title)
+        safe_url = escape(
+            item.url,
+            quote=True,
+        )
+
+        rows.append(
+            f'{index}. <a href="{safe_url}">'
+            f"{safe_title}</a>"
+        )
+
+    await message.answer(
+        "\n\n".join(rows),
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+    )
+
+
 @dispatcher.message(CommandStart())
 async def start_handler(
     message: Message,
@@ -177,8 +346,15 @@ async def start_handler(
 
     await message.answer(
         "loading...\n\n"
-        "Отправь ссылку на YouTube, "
-        "VK Видео или Rutube."
+        "Отправь ссылку на видео.\n\n"
+        "<b>Поддерживаются:</b>\n"
+        "• YouTube\n"
+        "• VK Видео\n"
+        "• Rutube\n"
+        "• TikTok\n\n"
+        "/help — инструкция\n"
+        "/history — последние загрузки",
+        parse_mode="HTML",
     )
 
 
@@ -187,9 +363,7 @@ async def link_handler(
     message: Message,
 ) -> None:
     if not is_allowed(message):
-        await message.answer(
-            "Нет доступа."
-        )
+        await message.answer("Нет доступа.")
         return
 
     url = (message.text or "").strip()
@@ -199,20 +373,16 @@ async def link_handler(
     ):
         await message.answer(
             "Это не похоже на ссылку.\n\n"
-            "Поддерживаются:\n"
-            "• YouTube\n"
-            "• VK Видео\n"
-            "• Rutube"
+            "Напиши /help, чтобы посмотреть "
+            "возможности и команды бота."
         )
         return
 
     if not is_supported_url(url):
         await message.answer(
             "Этот сайт пока не поддерживается.\n\n"
-            "Поддерживаются:\n"
-            "• YouTube\n"
-            "• VK Видео\n"
-            "• Rutube"
+            "Поддерживаются YouTube, VK Видео, "
+            "Rutube и TikTok."
         )
         return
 
@@ -234,8 +404,7 @@ async def link_handler(
 
     except Exception:
         logging.exception(
-            "Ошибка получения информации "
-            "о видео"
+            "Ошибка получения информации о видео"
         )
 
         await status_message.edit_text(
@@ -251,19 +420,48 @@ async def link_handler(
         return
 
     response = (
-        f"🎬 <b>{info.title}</b>\n\n"
-        f"Длительность: "
-        f"{format_duration(info.duration)}\n\n"
+        f"🎬 <b>{escape(info.title)}</b>\n\n"
+        f"⏱ {format_duration(info.duration)}\n\n"
         "Выбери качество:"
     )
 
-    await status_message.edit_text(
-        response,
-        parse_mode="HTML",
-        reply_markup=build_formats_keyboard(
-            info.formats
-        ),
+    keyboard = build_formats_keyboard(
+        info.formats
     )
+
+    if info.thumbnail:
+        try:
+            await status_message.delete()
+
+            status_message = (
+                await message.answer_photo(
+                    photo=URLInputFile(
+                        info.thumbnail
+                    ),
+                    caption=response,
+                    parse_mode="HTML",
+                    reply_markup=keyboard,
+                )
+            )
+
+        except Exception:
+            logging.exception(
+                "Не удалось отправить обложку"
+            )
+
+            status_message = (
+                await message.answer(
+                    response,
+                    parse_mode="HTML",
+                    reply_markup=keyboard,
+                )
+            )
+    else:
+        await status_message.edit_text(
+            response,
+            parse_mode="HTML",
+            reply_markup=keyboard,
+        )
 
     key = pending_key(
         chat_id=status_message.chat.id,
@@ -282,10 +480,7 @@ async def link_handler(
 async def cancel_format_handler(
     callback: CallbackQuery,
 ) -> None:
-    if (
-        callback.from_user.id
-        not in ALLOWED_USERS
-    ):
+    if callback.from_user.id not in ALLOWED_USERS:
         await callback.answer(
             "Нет доступа",
             show_alert=True,
@@ -298,8 +493,8 @@ async def cancel_format_handler(
         return
 
     key = pending_key(
-        chat_id=callback.message.chat.id,
-        message_id=callback.message.message_id,
+        callback.message.chat.id,
+        callback.message.message_id,
     )
 
     pending_video = pending_videos.pop(
@@ -315,7 +510,7 @@ async def cancel_format_handler(
                 pending_video.source_message_id
             ),
             error_text=(
-                "Не удалось удалить ссылку"
+                "Не удалось удалить исходную ссылку"
             ),
         )
 
@@ -328,15 +523,70 @@ async def cancel_format_handler(
 
 
 @dispatcher.callback_query(
+    F.data.startswith("download_cancel:")
+)
+async def cancel_active_download_handler(
+    callback: CallbackQuery,
+) -> None:
+    if callback.from_user.id not in ALLOWED_USERS:
+        await callback.answer(
+            "Нет доступа",
+            show_alert=True,
+        )
+        return
+
+    job_id = (
+        callback.data or ""
+    ).split(":", maxsplit=1)[-1]
+
+    active_download = active_downloads.get(
+        job_id
+    )
+
+    if active_download is None:
+        await callback.answer(
+            "Загрузка уже завершена",
+            show_alert=True,
+        )
+        return
+
+    if (
+        active_download.user_id
+        != callback.from_user.id
+    ):
+        await callback.answer(
+            "Это не твоя загрузка",
+            show_alert=True,
+        )
+        return
+
+    active_download.cancel_event.set()
+
+    await callback.answer(
+        "Останавливаю загрузку…"
+    )
+
+    if callback.message is not None:
+        try:
+            await edit_status_message(
+                callback.message,
+                (
+                    "🛑 <b>Останавливаю загрузку…</b>\n\n"
+                    "Удаляю временные файлы."
+                ),
+                reply_markup=None,
+            )
+        except Exception:
+            pass
+
+
+@dispatcher.callback_query(
     F.data.startswith("format:")
 )
 async def format_handler(
     callback: CallbackQuery,
 ) -> None:
-    if (
-        callback.from_user.id
-        not in ALLOWED_USERS
-    ):
+    if callback.from_user.id not in ALLOWED_USERS:
         await callback.answer(
             "Нет доступа",
             show_alert=True,
@@ -354,18 +604,24 @@ async def format_handler(
         callback.data or ""
     ).split(":")
 
-    if len(parts) != 3:
+    if len(parts) not in {3, 4}:
         await callback.answer(
             "Некорректный формат",
             show_alert=True,
         )
         return
 
-    _, format_id, height = parts
+    _, format_id, height = parts[:3]
+
+    has_audio = (
+        parts[3] == "1"
+        if len(parts) == 4
+        else False
+    )
 
     key = pending_key(
-        chat_id=callback.message.chat.id,
-        message_id=callback.message.message_id,
+        callback.message.chat.id,
+        callback.message.message_id,
     )
 
     pending_video = pending_videos.pop(
@@ -375,8 +631,7 @@ async def format_handler(
 
     if pending_video is None:
         await callback.answer(
-            "Ссылка устарела. "
-            "Отправь её заново.",
+            "Ссылка устарела. Отправь её заново.",
             show_alert=True,
         )
         return
@@ -385,29 +640,54 @@ async def format_handler(
         f"Выбрано {height}p"
     )
 
-    # У каждой загрузки отдельная папка.
     job_id = uuid4().hex
+    cancel_event = Event()
+
+    active_downloads[job_id] = ActiveDownload(
+        user_id=callback.from_user.id,
+        chat_id=callback.message.chat.id,
+        status_message_id=(
+            callback.message.message_id
+        ),
+        cancel_event=cancel_event,
+    )
 
     progress_queue: asyncio.Queue[
         DownloadProgress | None
     ] = asyncio.Queue()
 
     result = None
-    progress_task = None
+    progress_task: asyncio.Task[None] | None = None
 
-    # Если уже выполняются две задачи,
-    # пользователь увидит статус ожидания.
     if download_semaphore.locked():
-        await callback.message.edit_text(
-            "⏳ Загрузка добавлена в очередь.\n\n"
-            "Одновременно выполняются "
-            "не более двух загрузок."
+        await edit_status_message(
+            callback.message,
+            (
+                "⏳ <b>Загрузка в очереди</b>\n\n"
+                "Можно отменить её до начала."
+            ),
+            reply_markup=(
+                build_download_cancel_keyboard(
+                    job_id
+                )
+            ),
         )
 
     try:
         async with download_semaphore:
-            await callback.message.edit_text(
-                f"⬇️ Начинаю скачивание {height}p..."
+            if cancel_event.is_set():
+                raise DownloadCancelled()
+
+            await edit_status_message(
+                callback.message,
+                (
+                    f"⬇️ <b>Запускаю {height}p…</b>"
+                ),
+                reply_markup=(
+                    build_download_cancel_keyboard(
+                        job_id
+                    )
+                ),
             )
 
             progress_task = asyncio.create_task(
@@ -415,20 +695,49 @@ async def format_handler(
                     message=callback.message,
                     progress_queue=progress_queue,
                     height=height,
+                    job_id=job_id,
                 )
             )
 
             result = await download_video(
                 url=pending_video.url,
                 format_id=format_id,
+                has_audio=has_audio,
                 user_id=callback.from_user.id,
                 job_id=job_id,
                 progress_queue=progress_queue,
+                cancel_event=cancel_event,
             )
 
             if progress_task is not None:
-                await progress_task
+                try:
+                    await asyncio.wait_for(
+                        progress_task,
+                        timeout=5,
+                    )
+                except asyncio.TimeoutError:
+                    progress_task.cancel()
+
+                    try:
+                        await progress_task
+                    except asyncio.CancelledError:
+                        pass
+
                 progress_task = None
+
+            if cancel_event.is_set():
+                raise DownloadCancelled()
+
+            if result.filesize > MAX_FILE_SIZE:
+                await edit_status_message(
+                    callback.message,
+                    (
+                        "❌ <b>Файл больше "
+                        "1,9 ГБ</b>\n\n"
+                        "Выбери качество ниже."
+                    ),
+                )
+                return
 
             size_mb = (
                 result.filesize
@@ -436,25 +745,31 @@ async def format_handler(
                 / 1024
             )
 
-            if result.filesize > MAX_FILE_SIZE:
-                await callback.message.edit_text(
-                    "Файл получился больше "
-                    "1,9 ГБ.\n\n"
-                    "Отправь ссылку заново "
-                    "и выбери качество ниже."
-                )
-                return
-
-            await callback.message.edit_text(
-                "📤 Отправляю видео "
-                "в Telegram...\n\n"
-                f"Размер: {size_mb:.1f} МБ"
+            await edit_status_message(
+                callback.message,
+                (
+                    "📤 <b>Отправляю в Telegram…</b>\n\n"
+                    f"Размер: {size_mb:.1f} МБ"
+                ),
+                # Отмену во время отправки Telegram
+                # пока не показываем.
+                reply_markup=None,
             )
 
             await callback.message.answer_video(
-                video=FSInputFile(result.path),
+                video=FSInputFile(
+                    result.path
+                ),
                 caption=result.title,
                 supports_streaming=True,
+            )
+
+            await add_history_item(
+                user_id=callback.from_user.id,
+                title=result.title,
+                url=pending_video.url,
+                height=int(height),
+                filesize=result.filesize,
             )
 
             await delete_message_safely(
@@ -464,8 +779,7 @@ async def format_handler(
                     pending_video.source_message_id
                 ),
                 error_text=(
-                    "Не удалось удалить "
-                    "исходную ссылку"
+                    "Не удалось удалить исходную ссылку"
                 ),
             )
 
@@ -473,8 +787,7 @@ async def format_handler(
                 await callback.message.delete()
             except Exception:
                 logging.exception(
-                    "Не удалось удалить "
-                    "сообщение статуса"
+                    "Не удалось удалить статус"
                 )
 
             done_message = (
@@ -491,10 +804,34 @@ async def format_handler(
                 )
             )
 
+    except DownloadCancelled:
+        try:
+            await edit_status_message(
+                callback.message,
+                (
+                    "🚫 <b>Загрузка отменена</b>\n\n"
+                    "Временные файлы удалены."
+                ),
+                reply_markup=None,
+            )
+
+            asyncio.create_task(
+                delete_after(
+                    message=callback.message,
+                    delay=3,
+                )
+            )
+        except Exception:
+            pass
+
     except ValueError as error:
-        await callback.message.edit_text(
-            str(error)
-        )
+        try:
+            await edit_status_message(
+                callback.message,
+                f"❌ {escape(str(error))}",
+            )
+        except Exception:
+            pass
 
     except Exception:
         logging.exception(
@@ -502,14 +839,24 @@ async def format_handler(
         )
 
         try:
-            await callback.message.edit_text(
-                "Произошла ошибка при "
-                "скачивании или отправке видео."
+            await edit_status_message(
+                callback.message,
+                (
+                    "❌ <b>Не удалось скачать "
+                    "или отправить видео</b>\n\n"
+                    "Попробуй снова или выбери "
+                    "другое качество."
+                ),
             )
         except Exception:
             pass
 
     finally:
+        active_downloads.pop(
+            job_id,
+            None,
+        )
+
         if progress_task is not None:
             progress_task.cancel()
 
@@ -519,15 +866,13 @@ async def format_handler(
                 pass
 
         if result is not None:
-            # Удаляем папку конкретной задачи.
+            job_folder = result.path.parent
+            user_folder = job_folder.parent
+
             shutil.rmtree(
-                result.path.parent,
+                job_folder,
                 ignore_errors=True,
             )
-
-            # Если папка пользователя стала
-            # пустой — тоже удаляем её.
-            user_folder = result.path.parent.parent
 
             try:
                 user_folder.rmdir()
@@ -540,10 +885,8 @@ async def run_bot() -> None:
         level=logging.INFO
     )
 
-    api_server = (
-        TelegramAPIServer.from_base(
-            "http://127.0.0.1:8081"
-        )
+    api_server = TelegramAPIServer.from_base(
+        "http://127.0.0.1:8081"
     )
 
     session = AiohttpSession(
@@ -555,17 +898,18 @@ async def run_bot() -> None:
         session=session,
     )
 
+    # Создаёт меню команд Telegram.
+    # После этого при вводе /his Telegram
+    # предложит команду /history.
+    await setup_bot_commands(bot)
+
     print("loading... запущен")
     print(
         "Локальный Telegram Bot API: "
         "http://127.0.0.1:8081"
     )
-    print(
-        "Одновременных загрузок: 2"
-    )
-    print(
-        "Для остановки нажми Control+C"
-    )
+    print("Одновременных загрузок: 2")
+    print("Для остановки нажми Control+C")
 
     try:
         await dispatcher.start_polling(bot)

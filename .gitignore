@@ -7,7 +7,7 @@ __pycache__/
 downloads/*
 !downloads/.gitkeep
 
-
+data/history.json
 *.mp4
 *.mkv
 *.webm

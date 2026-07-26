@@ -10,9 +10,11 @@ class DownloadProgress:
     eta: int | None = None
 
 
-def format_bytes(size: int | float | None) -> str:
+def format_bytes(
+    size: int | float | None,
+) -> str:
     if size is None:
-        return "неизвестно"
+        return "—"
 
     size = float(size)
 
@@ -28,45 +30,68 @@ def format_bytes(size: int | float | None) -> str:
     return f"{size:.0f} Б"
 
 
-def format_speed(speed: float | None) -> str:
+def format_speed(
+    speed: float | None,
+) -> str:
     if not speed:
-        return "неизвестно"
+        return "—"
 
     return f"{format_bytes(speed)}/с"
 
 
-def format_eta(seconds: int | None) -> str:
+def format_eta(
+    seconds: int | None,
+) -> str:
     if seconds is None:
-        return "неизвестно"
+        return "—"
 
     if seconds < 60:
         return f"{seconds} сек"
 
-    minutes, seconds = divmod(seconds, 60)
+    minutes, remaining_seconds = divmod(
+        seconds,
+        60,
+    )
 
     if minutes < 60:
-        return f"{minutes} мин {seconds} сек"
+        return (
+            f"{minutes} мин "
+            f"{remaining_seconds} сек"
+        )
 
-    hours, minutes = divmod(minutes, 60)
+    hours, remaining_minutes = divmod(
+        minutes,
+        60,
+    )
 
-    return f"{hours} ч {minutes} мин"
+    return (
+        f"{hours} ч "
+        f"{remaining_minutes} мин"
+    )
 
 
 def build_progress_bar(
     downloaded: int,
     total: int | None,
-    length: int = 10,
+    length: int = 14,
 ) -> tuple[str, int | None]:
     if not total or total <= 0:
-        return "░" * length, None
+        return "▱" * length, None
 
-    ratio = min(max(downloaded / total, 0), 1)
+    ratio = min(
+        max(downloaded / total, 0),
+        1,
+    )
+
     percent = round(ratio * 100)
 
     filled = round(ratio * length)
     empty = length - filled
 
-    bar = "█" * filled + "░" * empty
+    bar = (
+        "▰" * filled
+        + "▱" * empty
+    )
 
     return bar, percent
 
@@ -77,8 +102,9 @@ def render_download_progress(
 ) -> str:
     if progress.status == "processing":
         return (
-            "⚙️ Обрабатываю видео...\n\n"
-            "Объединяю видео и звук."
+            "⚙️ <b>Подготовка файла</b>\n\n"
+            "<code>▰▰▰▰▰▰▰▰▰▰▰▰▰▰</code>\n\n"
+            "Объединяю видео и звук…"
         )
 
     bar, percent = build_progress_bar(
@@ -89,21 +115,16 @@ def render_download_progress(
     percent_text = (
         f"{percent}%"
         if percent is not None
-        else "размер уточняется"
-    )
-
-    downloaded_text = format_bytes(
-        progress.downloaded_bytes
-    )
-
-    total_text = format_bytes(
-        progress.total_bytes
+        else "считаю размер"
     )
 
     return (
-        f"⬇️ Скачиваю {height}p\n\n"
-        f"{bar} {percent_text}\n\n"
-        f"{downloaded_text} / {total_text}\n"
-        f"Скорость: {format_speed(progress.speed)}\n"
-        f"Осталось: {format_eta(progress.eta)}"
+        f"⬇️ <b>Скачивание · {height}p</b>\n\n"
+        f"<code>{bar}</code>\n"
+        f"<b>{percent_text}</b>\n\n"
+        f"📦 {format_bytes(progress.downloaded_bytes)}"
+        f" из {format_bytes(progress.total_bytes)}\n"
+        f"⚡ {format_speed(progress.speed)}\n"
+        f"⏳ {format_eta(progress.eta)}\n\n"
+        "Можно отменить загрузку кнопкой ниже."
     )

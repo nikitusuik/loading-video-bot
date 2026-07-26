@@ -36,7 +36,8 @@ def build_formats_keyboard(
             ),
             callback_data=(
                 f"format:{video_format.format_id}:"
-                f"{video_format.height}"
+                f"{video_format.height}:"
+                f"{1 if video_format.has_audio else 0}"
             ),
         )
 

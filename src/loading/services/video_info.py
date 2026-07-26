@@ -1,5 +1,6 @@
 import asyncio
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
@@ -11,6 +12,7 @@ SUPPORTED_DOMAINS = (
     "vk.com",
     "vkvideo.ru",
     "rutube.ru",
+    "tiktok.com",
 )
 
 
@@ -20,6 +22,7 @@ class VideoFormat:
     height: int
     extension: str
     filesize: int | None
+    has_audio: bool
 
 
 @dataclass
@@ -27,12 +30,32 @@ class VideoInfo:
     title: str
     duration: int | None
     webpage_url: str
+    thumbnail: str | None
     formats: list[VideoFormat]
 
 
 def is_supported_url(url: str) -> bool:
-    url_lower = url.lower()
-    return any(domain in url_lower for domain in SUPPORTED_DOMAINS)
+    """
+    Проверяет домен ссылки.
+
+    Поддомены тоже поддерживаются:
+    www.youtube.com, vm.tiktok.com и так далее.
+    """
+    try:
+        hostname = urlparse(url).hostname
+    except ValueError:
+        return False
+
+    if not hostname:
+        return False
+
+    hostname = hostname.lower()
+
+    return any(
+        hostname == domain
+        or hostname.endswith(f".{domain}")
+        for domain in SUPPORTED_DOMAINS
+    )
 
 
 def _extract_video_info(url: str) -> VideoInfo:
@@ -44,7 +67,15 @@ def _extract_video_info(url: str) -> VideoInfo:
     }
 
     with YoutubeDL(options) as ydl:
-        data = ydl.extract_info(url, download=False)
+        data = ydl.extract_info(
+            url,
+            download=False,
+        )
+
+    if not data:
+        raise ValueError(
+            "Сервис не вернул информацию о видео"
+        )
 
     formats_by_height: dict[int, VideoFormat] = {}
 
@@ -54,52 +85,125 @@ def _extract_video_info(url: str) -> VideoInfo:
         if not isinstance(height, int):
             continue
 
-        # Оставляем только форматы с видеодорожкой.
+        # Пропускаем чистые аудиодорожки.
         if item.get("vcodec") == "none":
             continue
 
-        # Пока показываем только разумные варианты.
-        if height < 360 or height > 2160:
+        # Ограничиваем разумный диапазон качества.
+        if height < 240 or height > 4320:
             continue
 
-        filesize = item.get("filesize") or item.get("filesize_approx")
-
-        current = VideoFormat(
-            format_id=str(item.get("format_id", "")),
-            height=height,
-            extension=str(item.get("ext", "")),
-            filesize=filesize if isinstance(filesize, int) else None,
+        format_id = str(
+            item.get("format_id") or ""
         )
 
-        previous = formats_by_height.get(height)
-
-        # Для каждого разрешения оставляем самый крупный вариант.
-        if previous is None:
-            formats_by_height[height] = current
+        if not format_id:
             continue
 
-        previous_size = previous.filesize or 0
-        current_size = current.filesize or 0
+        raw_filesize = (
+            item.get("filesize")
+            or item.get("filesize_approx")
+        )
 
-        if current_size > previous_size:
-            formats_by_height[height] = current
+        filesize = (
+            int(raw_filesize)
+            if isinstance(raw_filesize, (int, float))
+            else None
+        )
+
+        has_audio = (
+            item.get("acodec")
+            not in (None, "none")
+        )
+
+        current_format = VideoFormat(
+            format_id=format_id,
+            height=height,
+            extension=str(
+                item.get("ext") or ""
+            ),
+            filesize=filesize,
+            has_audio=has_audio,
+        )
+
+        previous_format = formats_by_height.get(
+            height
+        )
+
+        if previous_format is None:
+            formats_by_height[height] = (
+                current_format
+            )
+            continue
+
+        # Для одного разрешения предпочитаем
+        # готовый mp4 с аудио — без merge после скачки.
+        def format_priority(
+            video_format: VideoFormat,
+        ) -> tuple[bool, bool, int]:
+            return (
+                video_format.has_audio,
+                video_format.extension == "mp4",
+                video_format.filesize or 0,
+            )
+
+        if (
+            format_priority(current_format)
+            > format_priority(previous_format)
+        ):
+            formats_by_height[height] = (
+                current_format
+            )
 
     formats = sorted(
         formats_by_height.values(),
-        key=lambda video_format: video_format.height,
+        key=lambda item: item.height,
         reverse=True,
     )
 
+    raw_duration = data.get("duration")
+
+    duration = (
+        int(raw_duration)
+        if isinstance(raw_duration, (int, float))
+        else None
+    )
+
+    raw_thumbnail = data.get("thumbnail")
+
+    thumbnail = (
+        str(raw_thumbnail)
+        if raw_thumbnail
+        else None
+    )
+
+    title = str(
+        data.get("title")
+        or data.get("description")
+        or "Без названия"
+    )
+
     return VideoInfo(
-        title=str(data.get("title") or "Без названия"),
-        duration=data.get("duration"),
-        webpage_url=str(data.get("webpage_url") or url),
+        title=title,
+        duration=duration,
+        webpage_url=str(
+            data.get("webpage_url") or url
+        ),
+        thumbnail=thumbnail,
         formats=formats,
     )
 
 
-async def extract_video_info(url: str) -> VideoInfo:
+async def extract_video_info(
+    url: str,
+) -> VideoInfo:
     try:
-        return await asyncio.to_thread(_extract_video_info, url)
+        return await asyncio.to_thread(
+            _extract_video_info,
+            url,
+        )
+
     except DownloadError as error:
-        raise ValueError("Не удалось получить информацию о видео") from error
+        raise ValueError(
+            "Не удалось получить информацию о видео"
+        ) from error

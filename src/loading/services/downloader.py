@@ -3,6 +3,7 @@ import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 from typing import Callable
 
 from yt_dlp import YoutubeDL
@@ -13,7 +14,14 @@ from loading.progress import DownloadProgress
 
 DOWNLOADS_DIR = Path("downloads")
 
+# Одновременно загружаем несколько частей DASH/HLS.
+CONCURRENT_FRAGMENT_DOWNLOADS = 8
+
 ProgressCallback = Callable[[DownloadProgress], None]
+
+
+class DownloadCancelled(Exception):
+    """Пользователь отменил загрузку."""
 
 
 @dataclass
@@ -54,7 +62,6 @@ def find_downloaded_file(folder: Path) -> Path:
             "Скачанный файл не найден"
         )
 
-    # Сначала пытаемся найти итоговый MP4.
     mp4_files = [
         path
         for path in files
@@ -69,12 +76,63 @@ def find_downloaded_file(folder: Path) -> Path:
     )
 
 
+def build_download_format(
+    format_id: str,
+    has_audio: bool,
+) -> str:
+    if has_audio:
+        return format_id
+
+    return (
+        f"{format_id}+bestaudio/"
+        f"{format_id}"
+    )
+
+
+def build_ytdlp_options(
+    output_template: str,
+    format_id: str,
+    has_audio: bool,
+    progress_hook: Callable[[dict], None],
+) -> dict:
+    return {
+        "outtmpl": output_template,
+        "format": build_download_format(
+            format_id=format_id,
+            has_audio=has_audio,
+        ),
+        "merge_output_format": "mp4",
+        "noplaylist": True,
+        "restrictfilenames": True,
+        "quiet": True,
+        "no_warnings": True,
+        "retries": 3,
+        "fragment_retries": 3,
+        "socket_timeout": 30,
+        "concurrent_fragment_downloads": (
+            CONCURRENT_FRAGMENT_DOWNLOADS
+        ),
+        "http_chunk_size": 10 * 1024 * 1024,
+        "postprocessor_args": {
+            "Merger": [
+                "-threads",
+                "0",
+            ],
+        },
+        "progress_hooks": [
+            progress_hook,
+        ],
+    }
+
+
 def download_video_sync(
     url: str,
     format_id: str,
+    has_audio: bool,
     user_id: int,
     job_id: str,
     progress_callback: ProgressCallback,
+    cancel_event: Event,
 ) -> DownloadResult:
     job_folder = (
         DOWNLOADS_DIR
@@ -89,19 +147,24 @@ def download_video_sync(
         / "%(title).100B-%(id)s.%(ext)s"
     )
 
-    # Не отправляем обновления чаще одного раза
-    # примерно в две секунды.
     last_progress_update = 0.0
 
     def progress_hook(data: dict) -> None:
         nonlocal last_progress_update
+
+        # Проверяем отмену до ограничения частоты обновлений.
+        # Поэтому кнопка обычно срабатывает быстро.
+        if cancel_event.is_set():
+            raise DownloadCancelled(
+                "Загрузка отменена пользователем"
+            )
 
         status = data.get("status")
 
         if status == "downloading":
             now = time.monotonic()
 
-            if now - last_progress_update < 2:
+            if now - last_progress_update < 1.5:
                 return
 
             last_progress_update = now
@@ -137,6 +200,11 @@ def download_video_sync(
             )
 
         elif status == "finished":
+            if cancel_event.is_set():
+                raise DownloadCancelled(
+                    "Загрузка отменена пользователем"
+                )
+
             progress_callback(
                 DownloadProgress(
                     status="processing",
@@ -155,30 +223,28 @@ def download_video_sync(
                 )
             )
 
-    options = {
-        "outtmpl": output_template,
-        "format": (
-            f"{format_id}+bestaudio/"
-            f"{format_id}"
-        ),
-        "merge_output_format": "mp4",
-        "noplaylist": True,
-        "restrictfilenames": True,
-        "quiet": True,
-        "no_warnings": True,
-        "retries": 3,
-        "fragment_retries": 3,
-        "socket_timeout": 30,
-        "progress_hooks": [
-            progress_hook,
-        ],
-    }
+    options = build_ytdlp_options(
+        output_template=output_template,
+        format_id=format_id,
+        has_audio=has_audio,
+        progress_hook=progress_hook,
+    )
 
     try:
+        if cancel_event.is_set():
+            raise DownloadCancelled(
+                "Загрузка отменена пользователем"
+            )
+
         with YoutubeDL(options) as ydl:
             info = ydl.extract_info(
                 url,
                 download=True,
+            )
+
+        if cancel_event.is_set():
+            raise DownloadCancelled(
+                "Загрузка отменена пользователем"
             )
 
         downloaded_file = find_downloaded_file(
@@ -197,6 +263,8 @@ def download_video_sync(
         )
 
     except Exception:
+        # Чистим .part, видео, аудио и всё остальное
+        # как при ошибке, так и при отмене.
         shutil.rmtree(
             job_folder,
             ignore_errors=True,
@@ -207,36 +275,48 @@ def download_video_sync(
 async def download_video(
     url: str,
     format_id: str,
+    has_audio: bool,
     user_id: int,
     job_id: str,
     progress_queue: asyncio.Queue[
         DownloadProgress | None
     ],
+    cancel_event: Event,
 ) -> DownloadResult:
     loop = asyncio.get_running_loop()
 
     def send_progress(
         progress: DownloadProgress,
     ) -> None:
-        # progress_hook работает в другом потоке.
-        # Поэтому передаём данные в event loop
-        # безопасным способом.
-        loop.call_soon_threadsafe(
-            progress_queue.put_nowait,
-            progress,
-        )
+        try:
+            loop.call_soon_threadsafe(
+                progress_queue.put_nowait,
+                progress,
+            )
+        except RuntimeError:
+            pass
 
     try:
         return await asyncio.to_thread(
             download_video_sync,
             url,
             format_id,
+            has_audio,
             user_id,
             job_id,
             send_progress,
+            cancel_event,
         )
 
+    except DownloadCancelled:
+        raise
+
     except DownloadError as error:
+        if cancel_event.is_set():
+            raise DownloadCancelled(
+                "Загрузка отменена пользователем"
+            ) from error
+
         raise ValueError(
             "Не удалось скачать выбранное качество."
         ) from error
@@ -248,7 +328,10 @@ async def download_video(
         ) from error
 
     finally:
-        loop.call_soon_threadsafe(
-            progress_queue.put_nowait,
-            None,
-        )
+        try:
+            loop.call_soon_threadsafe(
+                progress_queue.put_nowait,
+                None,
+            )
+        except RuntimeError:
+            pass
