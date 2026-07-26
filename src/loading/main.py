@@ -21,6 +21,11 @@ from loading.services.video_info import (
 
 dispatcher = Dispatcher()
 
+# Безопасный предел для одного итогового файла.
+# Локальный Telegram Bot API поддерживает до 2000 МБ,
+# но оставляем запас на погрешность и служебные данные.
+MAX_FILE_SIZE = 1900 * 1024 * 1024
+
 
 @dataclass
 class PendingVideo:
@@ -40,8 +45,25 @@ def is_allowed(message: Message) -> bool:
     return message.from_user.id in ALLOWED_USERS
 
 
+async def delete_message_safely(
+    bot: Bot,
+    chat_id: int,
+    message_id: int,
+    error_text: str,
+) -> None:
+    try:
+        await bot.delete_message(
+            chat_id=chat_id,
+            message_id=message_id,
+        )
+    except Exception:
+        logging.exception(error_text)
+
+
 @dispatcher.message(Command("id"))
-async def id_handler(message: Message) -> None:
+async def id_handler(
+    message: Message,
+) -> None:
     if message.from_user is None:
         return
 
@@ -53,7 +75,9 @@ async def id_handler(message: Message) -> None:
 
 
 @dispatcher.message(CommandStart())
-async def start_handler(message: Message) -> None:
+async def start_handler(
+    message: Message,
+) -> None:
     if not is_allowed(message):
         await message.answer(
             "Нет доступа.\n\n"
@@ -68,26 +92,36 @@ async def start_handler(message: Message) -> None:
 
 
 @dispatcher.message(F.text)
-async def link_handler(message: Message) -> None:
+async def link_handler(
+    message: Message,
+) -> None:
     if not is_allowed(message):
-        await message.answer("Нет доступа.")
+        await message.answer(
+            "Нет доступа."
+        )
         return
 
     url = (message.text or "").strip()
 
-    if not url.startswith(("http://", "https://")):
+    if not url.startswith(
+        ("http://", "https://")
+    ):
         await message.answer(
-            "Отправь ссылку, которая начинается с http:// или https://"
+            "Это не похоже на ссылку.\n\n"
+            "Отправь ссылку на YouTube, VK Видео или Rutube."
         )
         return
 
     if not is_supported_url(url):
         await message.answer(
-            "Пока поддерживаются только YouTube, VK Видео и Rutube."
+            "Этот сайт пока не поддерживается.\n\n"
+            "Поддерживаются YouTube, VK Видео и Rutube."
         )
         return
 
-    status_message = await message.answer("Проверяю ссылку...")
+    status_message = await message.answer(
+        "Проверяю ссылку..."
+    )
 
     try:
         info = await extract_video_info(url)
@@ -95,12 +129,15 @@ async def link_handler(message: Message) -> None:
     except ValueError:
         await status_message.edit_text(
             "Не удалось получить информацию о видео.\n\n"
-            "Возможно, видео удалено, закрыто или требует авторизацию."
+            "Возможно, видео удалено, закрыто "
+            "или требует авторизацию."
         )
         return
 
     except Exception:
-        logging.exception("Ошибка при получении информации о видео")
+        logging.exception(
+            "Ошибка при получении информации о видео"
+        )
 
         await status_message.edit_text(
             "Произошла неизвестная ошибка."
@@ -109,17 +146,21 @@ async def link_handler(message: Message) -> None:
 
     if not info.formats:
         await status_message.edit_text(
-            "Видео найдено, но подходящие варианты качества не обнаружены."
+            "Видео найдено, но подходящие варианты "
+            "качества не обнаружены."
         )
         return
 
     response = (
         f"🎬 <b>{info.title}</b>\n\n"
-        f"Длительность: {format_duration(info.duration)}\n\n"
+        f"Длительность: "
+        f"{format_duration(info.duration)}\n\n"
         f"Выбери качество:"
     )
 
-    keyboard = build_formats_keyboard(info.formats)
+    keyboard = build_formats_keyboard(
+        info.formats
+    )
 
     await status_message.edit_text(
         response,
@@ -127,13 +168,17 @@ async def link_handler(message: Message) -> None:
         reply_markup=keyboard,
     )
 
-    pending_videos[status_message.message_id] = PendingVideo(
+    pending_videos[
+        status_message.message_id
+    ] = PendingVideo(
         url=url,
         source_message_id=message.message_id,
     )
 
 
-@dispatcher.callback_query(F.data == "format:cancel")
+@dispatcher.callback_query(
+    F.data == "format:cancel"
+)
 async def cancel_format_handler(
     callback: CallbackQuery,
 ) -> None:
@@ -144,7 +189,9 @@ async def cancel_format_handler(
         )
         return
 
-    await callback.answer("Отменено")
+    await callback.answer(
+        "Отменено"
+    )
 
     if callback.message is None:
         return
@@ -155,15 +202,15 @@ async def cancel_format_handler(
     )
 
     if pending_video is not None:
-        try:
-            await callback.bot.delete_message(
-                chat_id=callback.message.chat.id,
-                message_id=pending_video.source_message_id,
-            )
-        except Exception:
-            logging.exception(
-                "Не удалось удалить сообщение пользователя со ссылкой"
-            )
+        await delete_message_safely(
+            bot=callback.bot,
+            chat_id=callback.message.chat.id,
+            message_id=pending_video.source_message_id,
+            error_text=(
+                "Не удалось удалить сообщение "
+                "пользователя со ссылкой"
+            ),
+        )
 
     try:
         await callback.message.delete()
@@ -173,7 +220,9 @@ async def cancel_format_handler(
         )
 
 
-@dispatcher.callback_query(F.data.startswith("format:"))
+@dispatcher.callback_query(
+    F.data.startswith("format:")
+)
 async def format_handler(
     callback: CallbackQuery,
 ) -> None:
@@ -232,14 +281,28 @@ async def format_handler(
             user_id=callback.from_user.id,
         )
 
-        size_mb = result.filesize / 1024 / 1024
+        size_mb = (
+            result.filesize
+            / 1024
+            / 1024
+        )
+
+        if result.filesize > MAX_FILE_SIZE:
+            await callback.message.edit_text(
+                "Файл получился больше 1,9 ГБ.\n\n"
+                "Отправь ссылку заново "
+                "и выбери качество ниже."
+            )
+            return
 
         await callback.message.edit_text(
-            f"📤 Отправляю видео в Telegram...\n\n"
+            "📤 Отправляю видео в Telegram...\n\n"
             f"Размер: {size_mb:.1f} МБ"
         )
 
-        video_file = FSInputFile(result.path)
+        video_file = FSInputFile(
+            result.path
+        )
 
         await callback.message.answer_video(
             video=video_file,
@@ -247,15 +310,14 @@ async def format_handler(
             supports_streaming=True,
         )
 
-        try:
-            await callback.bot.delete_message(
-                chat_id=callback.message.chat.id,
-                message_id=pending_video.source_message_id,
-            )
-        except Exception:
-            logging.exception(
+        await delete_message_safely(
+            bot=callback.bot,
+            chat_id=callback.message.chat.id,
+            message_id=pending_video.source_message_id,
+            error_text=(
                 "Не удалось удалить исходную ссылку"
-            )
+            ),
+        )
 
         try:
             await callback.message.delete()
@@ -271,14 +333,18 @@ async def format_handler(
 
     except Exception:
         logging.exception(
-            "Ошибка при скачивании или отправке видео"
+            "Ошибка при скачивании "
+            "или отправке видео"
         )
 
         await callback.message.edit_text(
-            "Произошла ошибка при скачивании или отправке видео."
+            "Произошла ошибка при скачивании "
+            "или отправке видео."
         )
 
     finally:
+        # Удаляем папку пользователя после любой попытки:
+        # успех, ошибка или слишком большой файл.
         if result is not None:
             shutil.rmtree(
                 result.path.parent,
@@ -287,7 +353,9 @@ async def format_handler(
 
 
 async def run_bot() -> None:
-    logging.basicConfig(level=logging.INFO)
+    logging.basicConfig(
+        level=logging.INFO
+    )
 
     api_server = TelegramAPIServer.from_base(
         "http://127.0.0.1:8081"
@@ -303,17 +371,26 @@ async def run_bot() -> None:
     )
 
     print("loading... запущен")
-    print("Локальный Telegram Bot API: http://127.0.0.1:8081")
-    print("Для остановки нажми Control+C")
+    print(
+        "Локальный Telegram Bot API: "
+        "http://127.0.0.1:8081"
+    )
+    print(
+        "Для остановки нажми Control+C"
+    )
 
     try:
-        await dispatcher.start_polling(bot)
+        await dispatcher.start_polling(
+            bot
+        )
     finally:
         await bot.session.close()
 
 
 def main() -> None:
-    asyncio.run(run_bot())
+    asyncio.run(
+        run_bot()
+    )
 
 
 if __name__ == "__main__":
