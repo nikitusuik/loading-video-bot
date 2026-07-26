@@ -1,13 +1,18 @@
 import asyncio
 import logging
+import shutil
+from dataclasses import dataclass
 
 from aiogram import Bot, Dispatcher, F
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.client.telegram import TelegramAPIServer
 from aiogram.filters import Command, CommandStart
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, FSInputFile, Message
 
 from loading.config import ALLOWED_USERS, BOT_TOKEN
 from loading.formatting import format_duration
 from loading.keyboards.formats import build_formats_keyboard
+from loading.services.downloader import download_video
 from loading.services.video_info import (
     extract_video_info,
     is_supported_url,
@@ -16,9 +21,16 @@ from loading.services.video_info import (
 
 dispatcher = Dispatcher()
 
-# Ключ: ID сообщения бота с кнопками.
-# Значение: ID сообщения пользователя со ссылкой.
-source_messages: dict[int, int] = {}
+
+@dataclass
+class PendingVideo:
+    url: str
+    source_message_id: int
+
+
+# Ключ — ID сообщения бота с кнопками.
+# Значение — ссылка и ID сообщения пользователя.
+pending_videos: dict[int, PendingVideo] = {}
 
 
 def is_allowed(message: Message) -> bool:
@@ -115,9 +127,10 @@ async def link_handler(message: Message) -> None:
         reply_markup=keyboard,
     )
 
-    # Запоминаем, какое сообщение пользователя относится
-    # к сообщению бота с кнопками.
-    source_messages[status_message.message_id] = message.message_id
+    pending_videos[status_message.message_id] = PendingVideo(
+        url=url,
+        source_message_id=message.message_id,
+    )
 
 
 @dispatcher.callback_query(F.data == "format:cancel")
@@ -136,26 +149,22 @@ async def cancel_format_handler(
     if callback.message is None:
         return
 
-    bot_message_id = callback.message.message_id
-
-    source_message_id = source_messages.pop(
-        bot_message_id,
+    pending_video = pending_videos.pop(
+        callback.message.message_id,
         None,
     )
 
-    # Удаляем сообщение пользователя со ссылкой.
-    if source_message_id is not None:
+    if pending_video is not None:
         try:
             await callback.bot.delete_message(
                 chat_id=callback.message.chat.id,
-                message_id=source_message_id,
+                message_id=pending_video.source_message_id,
             )
         except Exception:
             logging.exception(
                 "Не удалось удалить сообщение пользователя со ссылкой"
             )
 
-    # Удаляем сообщение бота с названием видео и кнопками.
     try:
         await callback.message.delete()
     except Exception:
@@ -175,6 +184,13 @@ async def format_handler(
         )
         return
 
+    if callback.message is None:
+        await callback.answer(
+            "Сообщение не найдено",
+            show_alert=True,
+        )
+        return
+
     callback_data = callback.data or ""
     parts = callback_data.split(":")
 
@@ -187,35 +203,113 @@ async def format_handler(
 
     _, format_id, height = parts
 
-    await callback.answer(
-        f"Выбрано качество {height}p"
+    pending_video = pending_videos.pop(
+        callback.message.message_id,
+        None,
     )
 
-    if callback.message:
-        # Удаляем запись из временного словаря,
-        # потому что выбор уже сделан.
-        source_messages.pop(
-            callback.message.message_id,
-            None,
+    if pending_video is None:
+        await callback.answer(
+            "Ссылка устарела. Отправь её заново.",
+            show_alert=True,
+        )
+        return
+
+    await callback.answer(
+        f"Выбрано {height}p"
+    )
+
+    await callback.message.edit_text(
+        f"⬇️ Скачиваю {height}p..."
+    )
+
+    result = None
+
+    try:
+        result = await download_video(
+            url=pending_video.url,
+            format_id=format_id,
+            user_id=callback.from_user.id,
+        )
+
+        size_mb = result.filesize / 1024 / 1024
+
+        await callback.message.edit_text(
+            f"📤 Отправляю видео в Telegram...\n\n"
+            f"Размер: {size_mb:.1f} МБ"
+        )
+
+        video_file = FSInputFile(result.path)
+
+        await callback.message.answer_video(
+            video=video_file,
+            caption=result.title,
+            supports_streaming=True,
+        )
+
+        try:
+            await callback.bot.delete_message(
+                chat_id=callback.message.chat.id,
+                message_id=pending_video.source_message_id,
+            )
+        except Exception:
+            logging.exception(
+                "Не удалось удалить исходную ссылку"
+            )
+
+        try:
+            await callback.message.delete()
+        except Exception:
+            logging.exception(
+                "Не удалось удалить сообщение статуса"
+            )
+
+    except ValueError as error:
+        await callback.message.edit_text(
+            str(error)
+        )
+
+    except Exception:
+        logging.exception(
+            "Ошибка при скачивании или отправке видео"
         )
 
         await callback.message.edit_text(
-            f"✅ Выбрано качество: {height}p\n\n"
-            f"ID формата: <code>{format_id}</code>\n\n"
-            f"Следующий этап — скачивание видео.",
-            parse_mode="HTML",
+            "Произошла ошибка при скачивании или отправке видео."
         )
+
+    finally:
+        if result is not None:
+            shutil.rmtree(
+                result.path.parent,
+                ignore_errors=True,
+            )
 
 
 async def run_bot() -> None:
     logging.basicConfig(level=logging.INFO)
 
-    bot = Bot(token=BOT_TOKEN)
+    api_server = TelegramAPIServer.from_base(
+        "http://127.0.0.1:8081"
+    )
+
+    session = AiohttpSession(
+        api=api_server
+    )
+
+    bot = Bot(
+        token=BOT_TOKEN,
+        session=session,
+    )
 
     print("loading... запущен")
+    print("Локальный Telegram Bot API: http://127.0.0.1:8081")
     print("Для остановки нажми Control+C")
 
-    await dispatcher.start_polling(bot)
+    try:
+        await dispatcher.start_polling(bot)
+    finally:
+        await bot.session.close()
 
 
 def main() -> None:
