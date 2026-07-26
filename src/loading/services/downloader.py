@@ -1,13 +1,19 @@
 import asyncio
 import shutil
+import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
 
+from loading.progress import DownloadProgress
+
 
 DOWNLOADS_DIR = Path("downloads")
+
+ProgressCallback = Callable[[DownloadProgress], None]
 
 
 @dataclass
@@ -18,33 +24,47 @@ class DownloadResult:
 
 
 def clear_directory(folder: Path) -> None:
-    """
-    Полностью очищает папку пользователя перед новой загрузкой.
-    Это удаляет остатки прошлых загрузок и недокачанные .part-файлы.
-    """
     if folder.exists():
-        shutil.rmtree(folder, ignore_errors=True)
+        shutil.rmtree(
+            folder,
+            ignore_errors=True,
+        )
 
-    folder.mkdir(parents=True, exist_ok=True)
+    folder.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
 
 
 def find_downloaded_file(folder: Path) -> Path:
-    """
-    Находит итоговый файл после работы yt-dlp и FFmpeg.
-    """
     files = [
         path
         for path in folder.iterdir()
         if path.is_file()
         and path.name != ".gitkeep"
-        and path.suffix not in {".part", ".ytdl", ".temp"}
+        and path.suffix not in {
+            ".part",
+            ".ytdl",
+            ".temp",
+        }
     ]
 
     if not files:
-        raise FileNotFoundError("Скачанный файл не найден")
+        raise FileNotFoundError(
+            "Скачанный файл не найден"
+        )
+
+    # Сначала пытаемся найти итоговый MP4.
+    mp4_files = [
+        path
+        for path in files
+        if path.suffix.lower() == ".mp4"
+    ]
+
+    candidates = mp4_files or files
 
     return max(
-        files,
+        candidates,
         key=lambda path: path.stat().st_mtime,
     )
 
@@ -53,30 +73,94 @@ def download_video_sync(
     url: str,
     format_id: str,
     user_id: int,
+    job_id: str,
+    progress_callback: ProgressCallback,
 ) -> DownloadResult:
-    """
-    Синхронная часть скачивания.
-    Запускается в отдельном потоке через asyncio.to_thread.
-    """
-    user_folder = DOWNLOADS_DIR / str(user_id)
+    job_folder = (
+        DOWNLOADS_DIR
+        / str(user_id)
+        / job_id
+    )
 
-    clear_directory(user_folder)
+    clear_directory(job_folder)
 
     output_template = str(
-        user_folder / "%(title).100B-%(id)s.%(ext)s"
+        job_folder
+        / "%(title).100B-%(id)s.%(ext)s"
     )
+
+    # Не отправляем обновления чаще одного раза
+    # примерно в две секунды.
+    last_progress_update = 0.0
+
+    def progress_hook(data: dict) -> None:
+        nonlocal last_progress_update
+
+        status = data.get("status")
+
+        if status == "downloading":
+            now = time.monotonic()
+
+            if now - last_progress_update < 2:
+                return
+
+            last_progress_update = now
+
+            total = (
+                data.get("total_bytes")
+                or data.get("total_bytes_estimate")
+            )
+
+            progress_callback(
+                DownloadProgress(
+                    status="downloading",
+                    downloaded_bytes=int(
+                        data.get("downloaded_bytes")
+                        or 0
+                    ),
+                    total_bytes=(
+                        int(total)
+                        if total
+                        else None
+                    ),
+                    speed=(
+                        float(data["speed"])
+                        if data.get("speed")
+                        else None
+                    ),
+                    eta=(
+                        int(data["eta"])
+                        if data.get("eta") is not None
+                        else None
+                    ),
+                )
+            )
+
+        elif status == "finished":
+            progress_callback(
+                DownloadProgress(
+                    status="processing",
+                    downloaded_bytes=int(
+                        data.get("downloaded_bytes")
+                        or 0
+                    ),
+                    total_bytes=int(
+                        data.get("total_bytes")
+                        or data.get(
+                            "total_bytes_estimate"
+                        )
+                        or 0
+                    )
+                    or None,
+                )
+            )
 
     options = {
         "outtmpl": output_template,
-
-        # Выбранная видеодорожка + лучшая аудиодорожка.
-        # Если выбранный формат уже содержит звук,
-        # используется запасной вариант с одним format_id.
         "format": (
             f"{format_id}+bestaudio/"
             f"{format_id}"
         ),
-
         "merge_output_format": "mp4",
         "noplaylist": True,
         "restrictfilenames": True,
@@ -85,6 +169,9 @@ def download_video_sync(
         "retries": 3,
         "fragment_retries": 3,
         "socket_timeout": 30,
+        "progress_hooks": [
+            progress_hook,
+        ],
     }
 
     try:
@@ -95,7 +182,7 @@ def download_video_sync(
             )
 
         downloaded_file = find_downloaded_file(
-            user_folder
+            job_folder
         )
 
         return DownloadResult(
@@ -104,14 +191,14 @@ def download_video_sync(
                 info.get("title")
                 or "Видео"
             ),
-            filesize=downloaded_file.stat().st_size,
+            filesize=(
+                downloaded_file.stat().st_size
+            ),
         )
 
     except Exception:
-        # Если скачивание или объединение упало,
-        # сразу удаляем все временные остатки.
         shutil.rmtree(
-            user_folder,
+            job_folder,
             ignore_errors=True,
         )
         raise
@@ -121,17 +208,32 @@ async def download_video(
     url: str,
     format_id: str,
     user_id: int,
+    job_id: str,
+    progress_queue: asyncio.Queue[
+        DownloadProgress | None
+    ],
 ) -> DownloadResult:
-    """
-    Асинхронная оболочка вокруг yt-dlp.
-    Не блокирует обработку других событий Telegram.
-    """
+    loop = asyncio.get_running_loop()
+
+    def send_progress(
+        progress: DownloadProgress,
+    ) -> None:
+        # progress_hook работает в другом потоке.
+        # Поэтому передаём данные в event loop
+        # безопасным способом.
+        loop.call_soon_threadsafe(
+            progress_queue.put_nowait,
+            progress,
+        )
+
     try:
         return await asyncio.to_thread(
             download_video_sync,
             url,
             format_id,
             user_id,
+            job_id,
+            send_progress,
         )
 
     except DownloadError as error:
@@ -141,5 +243,12 @@ async def download_video(
 
     except FileNotFoundError as error:
         raise ValueError(
-            "Видео скачалось, но итоговый файл не найден."
+            "Видео скачалось, но итоговый файл "
+            "не найден."
         ) from error
+
+    finally:
+        loop.call_soon_threadsafe(
+            progress_queue.put_nowait,
+            None,
+        )
