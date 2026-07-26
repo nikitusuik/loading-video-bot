@@ -240,7 +240,7 @@ wheels = [
 ]
 
 [[package]]
-name = "loading-bot"
+name = "loading-video-bot"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
@@ -253,7 +253,7 @@ dependencies = [
 requires-dist = [
     { name = "aiogram", specifier = ">=3.22.0" },
     { name = "python-dotenv", specifier = ">=1.2.1" },
-    { name = "yt-dlp", specifier = ">=2025.10.14" },
+    { name = "yt-dlp" },
 ]
 
 [[package]]

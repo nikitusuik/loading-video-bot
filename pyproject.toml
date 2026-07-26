@@ -1,5 +1,5 @@
 [project]
-name = "loading-bot"
+name = "loading-video-bot"
 version = "0.1.0"
 description = "Telegram bot for downloading videos from YouTube, VK Video and Rutube."
 readme = "README.md"
@@ -7,7 +7,7 @@ requires-python = ">=3.13"
 dependencies = [
     "aiogram>=3.22.0",
     "python-dotenv>=1.2.1",
-    "yt-dlp>=2025.10.14",
+    "yt-dlp",
 ]
 
 [project.scripts]
